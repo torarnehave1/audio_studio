@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, forwardRef, useImperativeHandle } from 'react';
 import WaveSurfer from 'wavesurfer.js';
 import RegionsPlugin from 'wavesurfer.js/dist/plugins/regions.js';
 import TimelinePlugin from 'wavesurfer.js/dist/plugins/timeline.js';
@@ -46,6 +46,7 @@ import { audioBufferToWav } from './utils/audio';
 import { readStoredUser, persistUser, clearUser, sendMagicLink, verifyMagicToken, type AuthUser, type AuthStatus } from './lib/auth';
 import ImpersonationBar from './components/ImpersonationBar';
 import DeployBadge from './components/DeployBadge';
+import ScriptTeleprompter, { type RecorderState } from './components/ScriptTeleprompter';
 
 const PORTFOLIO_API = 'https://audio-portfolio-worker.torarnehave.workers.dev';
 const UPLOAD_API = 'https://norwegian-transcription-worker.torarnehave.workers.dev';
@@ -1041,25 +1042,42 @@ const PortfolioBrowser = ({ email, token, isSuperadmin, onSelect }: {
 };
 
 /* ── Voice Recorder ── */
-type RecorderState = 'idle' | 'recording' | 'paused';
+interface VoiceRecorderHandle {
+  start: (append?: boolean) => Promise<boolean>;
+  pause: () => void;
+  resume: () => void;
+  stop: () => void;
+}
 
-const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
+const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
   onRecordingComplete: (blob: Blob) => void;
   hasAudio: boolean;
   onAppendRecording: (blob: Blob) => void;
-}) => {
+  onStateChange?: (state: RecorderState) => void;
+  onTimeChange?: (seconds: number) => void;
+}>(({ onRecordingComplete, hasAudio, onAppendRecording, onStateChange, onTimeChange }, ref) => {
   const [recorderState, setRecorderState] = useState<RecorderState>('idle');
   const [recordingTime, setRecordingTime] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
   const [isAppendMode, setIsAppendMode] = useState(false);
+  const isAppendModeRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
+  useEffect(() => {
+    onStateChange?.(recorderState);
+  }, [recorderState, onStateChange]);
+
+  useEffect(() => {
+    onTimeChange?.(recordingTime);
+  }, [recordingTime, onTimeChange]);
+
   const formatRecTime = (sec: number) => formatClock(sec);
 
   const startTimer = () => {
+    stopTimer();
     timerRef.current = setInterval(() => {
       setRecordingTime((prev) => prev + 1);
     }, 1000);
@@ -1072,9 +1090,11 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
     }
   };
 
-  const startRecording = async () => {
+  const startRecording = async (append = false): Promise<boolean> => {
     try {
       setMicError(null);
+      isAppendModeRef.current = append;
+      setIsAppendMode(append);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
 
@@ -1104,7 +1124,8 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
         // Stop all mic tracks
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
-        const wasAppend = isAppendMode;
+        const wasAppend = isAppendModeRef.current;
+        isAppendModeRef.current = false;
         setRecorderState('idle');
         setRecordingTime(0);
         setIsAppendMode(false);
@@ -1120,9 +1141,13 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
       setRecorderState('recording');
       setRecordingTime(0);
       startTimer();
+      return true;
     } catch (err) {
       console.error('Mic access error:', err);
+      isAppendModeRef.current = false;
+      setIsAppendMode(false);
       setMicError('Microphone access denied. Please allow mic permissions.');
+      return false;
     }
   };
 
@@ -1148,6 +1173,13 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
     }
   };
 
+  useImperativeHandle(ref, () => ({
+    start: (append = false) => startRecording(append),
+    pause: pauseRecording,
+    resume: resumeRecording,
+    stop: stopRecording,
+  }));
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1160,8 +1192,7 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
   }, []);
 
   const startAppendRecording = () => {
-    setIsAppendMode(true);
-    startRecording();
+    void startRecording(true);
   };
 
   if (recorderState === 'idle') {
@@ -1170,7 +1201,7 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
         <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">Record Voice</label>
         <button
           type="button"
-          onClick={startRecording}
+          onClick={() => { void startRecording(false); }}
           className="flex items-center justify-center w-full h-11 px-4 bg-zinc-50 border-2 border-dashed border-zinc-200 rounded-lg cursor-pointer hover:border-red-400 hover:bg-red-50/30 transition-all group"
         >
           <div className="flex items-center gap-2 text-zinc-500 group-hover:text-red-600">
@@ -1244,7 +1275,7 @@ const VoiceRecorder = ({ onRecordingComplete, hasAudio, onAppendRecording }: {
       </div>
     </div>
   );
-};
+});
 
 interface ClippingControlsProps {
   activeRegion: { start: number; end: number } | null;
@@ -1445,6 +1476,27 @@ export default function App() {
   const [track2Volume, setTrack2Volume] = useState(1);
   const [track2Muted, setTrack2Muted] = useState(false);
   const [track2Loading, setTrack2Loading] = useState(false);
+
+  // Voice recorder sync state for the script teleprompter
+  const voiceRecorderRef = useRef<VoiceRecorderHandle | null>(null);
+  const [recorderState, setRecorderState] = useState<RecorderState>('idle');
+  const [recordingTime, setRecordingTime] = useState(0);
+
+  const handleStartSyncedRecording = useCallback(async (append = false) => {
+    return (await voiceRecorderRef.current?.start(append)) ?? false;
+  }, []);
+
+  const handlePauseSyncedRecording = useCallback(() => {
+    voiceRecorderRef.current?.pause();
+  }, []);
+
+  const handleResumeSyncedRecording = useCallback(() => {
+    voiceRecorderRef.current?.resume();
+  }, []);
+
+  const handleStopSyncedRecording = useCallback(() => {
+    voiceRecorderRef.current?.stop();
+  }, []);
 
   // Bootstrap auth from localStorage + handle magic token in URL
   useEffect(() => {
@@ -2589,12 +2641,26 @@ export default function App() {
 
               {/* Voice Recorder */}
               <VoiceRecorder
+                ref={voiceRecorderRef}
                 onRecordingComplete={handleRecordingComplete}
                 hasAudio={!!audioUrl}
                 onAppendRecording={handleAppendRecording}
+                onStateChange={setRecorderState}
+                onTimeChange={setRecordingTime}
               />
             </div>
           </section>
+
+          {/* Reading Script & Teleprompter Section */}
+          <ScriptTeleprompter
+            recorderState={recorderState}
+            recordingTime={recordingTime}
+            hasAudio={!!audioUrl}
+            onStartRecording={handleStartSyncedRecording}
+            onPauseRecording={handlePauseSyncedRecording}
+            onResumeRecording={handleResumeSyncedRecording}
+            onStopRecording={handleStopSyncedRecording}
+          />
 
           {/* Waveform Section */}
           <section className="bg-white p-6 rounded-2xl border border-zinc-200 shadow-sm min-h-[300px] flex flex-col overflow-hidden">
