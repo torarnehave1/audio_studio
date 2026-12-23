@@ -411,3 +411,44 @@ export function formatScriptClock(sec: number): string {
   const r = s % 60;
   return `${m}:${r.toString().padStart(2, '0')}`;
 }
+
+/**
+ * Finds the integer WPM within [minWpm, maxWpm] whose script timeline duration
+ * most closely matches `targetDurationSec`.
+ */
+export function findWpmForDuration(
+  script: string,
+  targetDurationSec: number,
+  options: Omit<PaceOptions, 'wpm'>,
+  minWpm = 40,
+  maxWpm = 240
+): number {
+  const target = Math.max(1, targetDurationSec);
+  const lowBound = Math.max(30, Math.round(minWpm));
+  const highBound = Math.min(300, Math.round(maxWpm));
+
+  const slowDur = buildScriptTimeline(script, { ...options, wpm: lowBound }).totalDuration;
+  if (slowDur <= target) return lowBound;
+
+  const fastDur = buildScriptTimeline(script, { ...options, wpm: highBound }).totalDuration;
+  if (fastDur >= target) return highBound;
+
+  // totalDuration decreases monotonically as wpm increases
+  let lo = lowBound;
+  let hi = highBound;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const dur = buildScriptTimeline(script, { ...options, wpm: mid }).totalDuration;
+    if (dur > target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const candA = lo;
+  const candB = Math.max(lowBound, lo - 1);
+  const diffA = Math.abs(buildScriptTimeline(script, { ...options, wpm: candA }).totalDuration - target);
+  const diffB = Math.abs(buildScriptTimeline(script, { ...options, wpm: candB }).totalDuration - target);
+  return diffB <= diffA ? candB : candA;
+}

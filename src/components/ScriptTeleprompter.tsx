@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Edit3,
   FileText,
+  Layers,
   Link2,
   Maximize2,
   Mic,
@@ -23,25 +24,47 @@ import {
   Trash2,
   Unlink2,
   Upload,
+  Video,
 } from 'lucide-react';
 import {
   buildScriptTimeline,
   findTimelinePosition,
+  findWpmForDuration,
   formatScriptClock,
   remapTimeOnPaceChange,
   type ScriptTimeline,
 } from '../utils/scriptTiming';
+import VideoReferenceFrame, {
+  parseVideoUrl,
+  type VideoLayout,
+  type VideoReferenceHandle,
+  type VideoSource,
+} from './VideoReferenceFrame';
+import { extractAudioFromVideo, type ExtractedVideoAudio } from '../utils/videoAudio';
 
 export type RecorderState = 'idle' | 'recording' | 'paused';
+export type RecordMode = 'replace' | 'append' | 'overlay';
 
 export interface ScriptTeleprompterProps {
   recorderState: RecorderState;
   recordingTime: number;
   hasAudio: boolean;
-  onStartRecording: (append?: boolean) => Promise<boolean>;
+  onStartRecording: (mode?: RecordMode) => Promise<boolean>;
   onPauseRecording: () => void;
   onResumeRecording: () => void;
   onStopRecording: () => void;
+  onSplitVideoAudioToTrack1: (blob: Blob, displayName: string) => void;
+  onSplitVideoAudioToTrack2: (blob: Blob) => void;
+  onExportVideoWithAudio: (
+    videoUrl: string,
+    videoLabel: string,
+    cueStart: number,
+    signal: AbortSignal,
+    onProgress: (percent: number, elapsed: number, total: number) => void
+  ) => Promise<void>;
+  waveformPlaying?: boolean;
+  waveformTime?: number;
+  waveformSeekVersion?: number;
 }
 
 type PrompterMode = 'pacer' | 'scroll';
@@ -58,6 +81,9 @@ interface StoredScriptSettings {
   darkTheme: boolean;
   syncWithRecorder: boolean;
   isCollapsed: boolean;
+  videoLayout: VideoLayout;
+  syncWithVideo: boolean;
+  savedVideoUrl: string;
 }
 
 const STORAGE_KEY = 'audio-studio.script-teleprompter.v1';
@@ -73,6 +99,9 @@ const DEFAULT_SETTINGS: StoredScriptSettings = {
   darkTheme: true,
   syncWithRecorder: true,
   isCollapsed: false,
+  videoLayout: 'side',
+  syncWithVideo: true,
+  savedVideoUrl: '',
 };
 
 const PACE_PRESETS = [
@@ -115,6 +144,11 @@ function loadStoredSettings(): StoredScriptSettings {
       syncWithRecorder:
         typeof parsed.syncWithRecorder === 'boolean' ? parsed.syncWithRecorder : DEFAULT_SETTINGS.syncWithRecorder,
       isCollapsed: typeof parsed.isCollapsed === 'boolean' ? parsed.isCollapsed : DEFAULT_SETTINGS.isCollapsed,
+      videoLayout: parsed.videoLayout === 'top' ? 'top' : 'side',
+      syncWithVideo:
+        typeof parsed.syncWithVideo === 'boolean' ? parsed.syncWithVideo : DEFAULT_SETTINGS.syncWithVideo,
+      savedVideoUrl:
+        typeof parsed.savedVideoUrl === 'string' ? parsed.savedVideoUrl : DEFAULT_SETTINGS.savedVideoUrl,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -129,6 +163,12 @@ export default function ScriptTeleprompter({
   onPauseRecording,
   onResumeRecording,
   onStopRecording,
+  onSplitVideoAudioToTrack1,
+  onSplitVideoAudioToTrack2,
+  onExportVideoWithAudio,
+  waveformPlaying = false,
+  waveformTime = 0,
+  waveformSeekVersion = 0,
 }: ScriptTeleprompterProps) {
   const initial = useMemo(() => loadStoredSettings(), []);
 
@@ -143,19 +183,53 @@ export default function ScriptTeleprompter({
   const [syncWithRecorder, setSyncWithRecorder] = useState(initial.syncWithRecorder);
   const [isCollapsed, setIsCollapsed] = useState(initial.isCollapsed);
 
-  const [viewTab, setViewTab] = useState<ViewTab>(initial.scriptText.trim() ? 'read' : 'edit');
+  // Reference video frame state
+  const [videoSource, setVideoSource] = useState<VideoSource | null>(() =>
+    initial.savedVideoUrl ? parseVideoUrl(initial.savedVideoUrl) : null
+  );
+  const [showVideoPanel, setShowVideoPanel] = useState<boolean>(() => Boolean(initial.savedVideoUrl));
+  const [videoLayout, setVideoLayout] = useState<VideoLayout>(initial.videoLayout);
+  const [syncWithVideo, setSyncWithVideo] = useState<boolean>(initial.syncWithVideo);
+  const [videoMuted, setVideoMuted] = useState(true);
+  const [videoVolume, setVideoVolume] = useState(0.8);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [videoIsPlaying, setVideoIsPlaying] = useState(false);
+  const [videoCueStart, setVideoCueStart] = useState(0);
+  const [followWaveform, setFollowWaveform] = useState(false);
+
+  // Split audio & video+voiceover export state
+  const [isSplittingAudio, setIsSplittingAudio] = useState(false);
+  const [splitAudio, setSplitAudio] = useState<ExtractedVideoAudio | null>(null);
+  const [splitAudioError, setSplitAudioError] = useState<string | null>(null);
+  const [isExportingVideo, setIsExportingVideo] = useState(false);
+  const [videoExportProgress, setVideoExportProgress] = useState<{
+    percent: number;
+    elapsed: number;
+    total: number;
+  } | null>(null);
+  const [videoExportError, setVideoExportError] = useState<string | null>(null);
+  const videoExportAbortRef = useRef<AbortController | null>(null);
+  const splitAudioUrlRef = useRef<string | null>(null);
+
+  const [viewTab, setViewTab] = useState<ViewTab>(
+    initial.scriptText.trim() || initial.savedVideoUrl ? 'read' : 'edit'
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Playback state
   const [isReading, setIsReading] = useState(false);
   const [elapsedTime, setElapsedTime] = useState(0);
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [countdownAction, setCountdownAction] = useState<'read' | 'record' | 'append' | null>(null);
+  const [countdownAction, setCountdownAction] = useState<'read' | RecordMode | null>(null);
 
   const elapsedRef = useRef(0);
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number | null>(null);
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const videoRef = useRef<VideoReferenceHandle | null>(null);
+  const videoObjectUrlRef = useRef<string | null>(null);
+  const lastVideoDriftSyncRef = useRef<number>(0);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const tokenElsRef = useRef<Map<number, HTMLSpanElement>>(new Map());
@@ -165,6 +239,8 @@ export default function ScriptTeleprompter({
   const linkedToRecordingRef = useRef(false);
   const initiatedFromPrompterRef = useRef(false);
   const prevRecorderStateRef = useRef<RecorderState>(recorderState);
+  const prevWaveformPlayingRef = useRef<boolean>(waveformPlaying);
+  const prevWaveformSeekVersionRef = useRef<number>(waveformSeekVersion);
 
   const timeline = useMemo(
     () => buildScriptTimeline(scriptText, { wpm, paragraphPauseSec, smartPauses }),
@@ -175,6 +251,8 @@ export default function ScriptTeleprompter({
   const prevScriptTextRef = useRef(scriptText);
 
   const hasScript = timeline.tokens.length > 0;
+  const hasVideo = videoSource !== null;
+  const canRunPrompter = hasScript || hasVideo;
   const position = useMemo(() => findTimelinePosition(timeline, elapsedTime), [timeline, elapsedTime]);
 
   // Persist settings to localStorage
@@ -191,6 +269,9 @@ export default function ScriptTeleprompter({
         darkTheme,
         syncWithRecorder,
         isCollapsed,
+        videoLayout,
+        syncWithVideo,
+        savedVideoUrl: videoSource?.originalUrl || '',
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -207,6 +288,9 @@ export default function ScriptTeleprompter({
     darkTheme,
     syncWithRecorder,
     isCollapsed,
+    videoLayout,
+    syncWithVideo,
+    videoSource,
   ]);
 
   // Keep reading position stable when WPM / pause settings change live
@@ -241,13 +325,228 @@ export default function ScriptTeleprompter({
     setCountdownAction(null);
   }, []);
 
-  // Cleanup timers on unmount
+  const clearSplitAudioState = useCallback(() => {
+    if (splitAudioUrlRef.current) {
+      URL.revokeObjectURL(splitAudioUrlRef.current);
+      splitAudioUrlRef.current = null;
+    }
+    setSplitAudio(null);
+    setSplitAudioError(null);
+    setVideoExportError(null);
+    videoExportAbortRef.current?.abort();
+    videoExportAbortRef.current = null;
+  }, []);
+
+  // Cleanup timers, video blob URL, and split audio blob URL on unmount
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+      if (splitAudioUrlRef.current) {
+        URL.revokeObjectURL(splitAudioUrlRef.current);
+        splitAudioUrlRef.current = null;
+      }
+      videoExportAbortRef.current?.abort();
     };
   }, []);
+
+  const handleSelectVideoFile = useCallback((file: File) => {
+    clearSplitAudioState();
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    videoObjectUrlRef.current = objectUrl;
+    setVideoSource({
+      kind: 'file',
+      url: objectUrl,
+      label: file.name,
+    });
+    setVideoCueStart(0);
+    setVideoDuration(0);
+    setVideoMuted(true);
+    setShowVideoPanel(true);
+    setIsCollapsed(false);
+  }, [clearSplitAudioState]);
+
+  const handleLoadVideoUrl = useCallback((rawUrl: string): string | null => {
+    const parsed = parseVideoUrl(rawUrl);
+    if (!parsed) {
+      return 'Enter a valid http(s) video URL (.mp4, .webm, .mov, YouTube, or Vimeo).';
+    }
+    clearSplitAudioState();
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    setVideoSource(parsed);
+    setVideoCueStart(0);
+    setVideoDuration(0);
+    setVideoMuted(true);
+    setShowVideoPanel(true);
+    setIsCollapsed(false);
+    return null;
+  }, [clearSplitAudioState]);
+
+  const handleClearVideo = useCallback(() => {
+    videoRef.current?.pause();
+    clearSplitAudioState();
+    if (videoObjectUrlRef.current) {
+      URL.revokeObjectURL(videoObjectUrlRef.current);
+      videoObjectUrlRef.current = null;
+    }
+    setVideoSource(null);
+    setVideoDuration(0);
+    setVideoIsPlaying(false);
+    setVideoCueStart(0);
+    setFollowWaveform(false);
+    if (!hasScript) {
+      setIsReading(false);
+      setViewTab('edit');
+    }
+  }, [hasScript, clearSplitAudioState]);
+
+  const handleSplitAudio = useCallback(async () => {
+    if (!videoSource || (videoSource.kind !== 'file' && videoSource.kind !== 'url')) return;
+    setIsSplittingAudio(true);
+    setSplitAudioError(null);
+    try {
+      const extracted = await extractAudioFromVideo(videoSource.url, videoSource.label);
+      if (splitAudioUrlRef.current) {
+        URL.revokeObjectURL(splitAudioUrlRef.current);
+      }
+      splitAudioUrlRef.current = extracted.url;
+      setSplitAudio(extracted);
+      // Mute original video audio now that it has been split off
+      setVideoMuted(true);
+      setFollowWaveform(true);
+
+      const baseName = videoSource.label.replace(/\.[^.]+$/, '') || 'Video';
+      if (!hasAudio) {
+        onSplitVideoAudioToTrack1(extracted.blob, `${baseName} (Video Audio)`);
+      } else {
+        onSplitVideoAudioToTrack2(extracted.blob);
+      }
+    } catch (err) {
+      setSplitAudioError(err instanceof Error ? err.message : 'Failed to split audio from video.');
+    } finally {
+      setIsSplittingAudio(false);
+    }
+  }, [videoSource, hasAudio, onSplitVideoAudioToTrack1, onSplitVideoAudioToTrack2]);
+
+  const handleLoadSplitToTrack1 = useCallback(() => {
+    if (!splitAudio || !videoSource) return;
+    const baseName = videoSource.label.replace(/\.[^.]+$/, '') || 'Video';
+    onSplitVideoAudioToTrack1(splitAudio.blob, `${baseName} (Video Audio)`);
+    setVideoMuted(true);
+    setFollowWaveform(true);
+  }, [splitAudio, videoSource, onSplitVideoAudioToTrack1]);
+
+  const handleLoadSplitToTrack2 = useCallback(() => {
+    if (!splitAudio) return;
+    onSplitVideoAudioToTrack2(splitAudio.blob);
+    setVideoMuted(true);
+    setFollowWaveform(true);
+  }, [splitAudio, onSplitVideoAudioToTrack2]);
+
+  const handleDownloadSplitAudio = useCallback(() => {
+    if (!splitAudio) return;
+    const link = document.createElement('a');
+    link.href = splitAudio.url;
+    link.download = splitAudio.fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }, [splitAudio]);
+
+  const handleExportVideoWithVoiceover = useCallback(async () => {
+    if (!videoSource || (videoSource.kind !== 'file' && videoSource.kind !== 'url') || !hasAudio) return;
+    videoExportAbortRef.current?.abort();
+    const controller = new AbortController();
+    videoExportAbortRef.current = controller;
+    setIsExportingVideo(true);
+    setVideoExportError(null);
+    setVideoExportProgress({ percent: 0, elapsed: 0, total: Math.max(0, videoDuration - videoCueStart) });
+
+    try {
+      await onExportVideoWithAudio(
+        videoSource.url,
+        videoSource.label,
+        videoCueStart,
+        controller.signal,
+        (percent, elapsed, total) => setVideoExportProgress({ percent, elapsed, total })
+      );
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setVideoExportError(err instanceof Error ? err.message : 'Failed to export video with voiceover.');
+      }
+    } finally {
+      if (videoExportAbortRef.current === controller) {
+        videoExportAbortRef.current = null;
+      }
+      setIsExportingVideo(false);
+      setVideoExportProgress(null);
+    }
+  }, [videoSource, hasAudio, videoDuration, videoCueStart, onExportVideoWithAudio]);
+
+  const handleCancelVideoExport = useCallback(() => {
+    videoExportAbortRef.current?.abort();
+    videoExportAbortRef.current = null;
+  }, []);
+
+  const handleCueStartChange = useCallback((seconds: number) => {
+    const nextCue = Math.max(0, seconds);
+    setVideoCueStart(nextCue);
+    elapsedRef.current = 0;
+    setElapsedTime(0);
+    lastScrolledTokenRef.current = -1;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  const handleFitPaceToVideo = useCallback(() => {
+    if (!hasScript || videoDuration <= 0) return;
+    const span = Math.max(1, videoDuration - videoCueStart);
+    const targetWpm = findWpmForDuration(scriptText, span, {
+      paragraphPauseSec,
+      smartPauses,
+    });
+    setWpm(targetWpm);
+  }, [hasScript, videoDuration, videoCueStart, scriptText, paragraphPauseSec, smartPauses]);
+
+  const handleUserSeekVideo = useCallback(
+    (newVideoTime: number) => {
+      if (!syncWithVideo) return;
+      const mapped = Math.max(0, newVideoTime - videoCueStart);
+      if (hasScript) {
+        const clamped = Math.min(timeline.totalDuration, mapped);
+        elapsedRef.current = clamped;
+        setElapsedTime(clamped);
+        lastScrolledTokenRef.current = -1;
+        if (prompterMode === 'scroll' && scrollContainerRef.current && timeline.totalDuration > 0) {
+          const maxScroll = Math.max(
+            0,
+            scrollContainerRef.current.scrollHeight - scrollContainerRef.current.clientHeight
+          );
+          isProgrammaticScrollRef.current = true;
+          scrollContainerRef.current.scrollTop = (clamped / timeline.totalDuration) * maxScroll;
+          requestAnimationFrame(() => {
+            isProgrammaticScrollRef.current = false;
+          });
+        }
+      } else {
+        elapsedRef.current = mapped;
+        setElapsedTime(mapped);
+      }
+    },
+    [syncWithVideo, videoCueStart, hasScript, timeline.totalDuration, prompterMode]
+  );
 
   // Lock body scroll in fullscreen focus mode
   useEffect(() => {
@@ -259,9 +558,10 @@ export default function ScriptTeleprompter({
     };
   }, [isFullscreen]);
 
-  // Animation loop driving reading clock & smooth scroll
+  // Animation loop driving reading clock, smooth scroll, and gentle video drift sync
   useEffect(() => {
-    if (!isReading || timeline.totalDuration <= 0) {
+    const canTrackClock = timeline.totalDuration > 0 || (hasVideo && syncWithVideo);
+    if (!isReading || !canTrackClock) {
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -276,23 +576,57 @@ export default function ScriptTeleprompter({
     const tick = (now: number) => {
       const prev = lastFrameRef.current ?? now;
       lastFrameRef.current = now;
-      const dt = Math.min(0.2, Math.max(0, (now - prev) / 1000));
-      const next = Math.min(totalDur, elapsedRef.current + dt);
-      elapsedRef.current = next;
-      setElapsedTime(next);
 
-      if (prompterMode === 'scroll' && scrollContainerRef.current) {
+      // Pause advancing the teleprompter clock while a remote native video is actively buffering
+      const vHandle = videoRef.current;
+      const waitingOnVideo = Boolean(
+        hasVideo && syncWithVideo && vHandle?.isNative() && vHandle.isBuffering()
+      );
+
+      let next = elapsedRef.current;
+      if (!waitingOnVideo) {
+        if (totalDur > 0) {
+          const dt = Math.min(0.2, Math.max(0, (now - prev) / 1000));
+          next = Math.min(totalDur, elapsedRef.current + dt);
+        } else if (hasVideo && vHandle?.isNative()) {
+          // Script-free video voiceover: follow the video clock directly
+          next = Math.max(0, vHandle.getCurrentTime() - videoCueStart);
+        } else {
+          const dt = Math.min(0.2, Math.max(0, (now - prev) / 1000));
+          next = elapsedRef.current + dt;
+        }
+        elapsedRef.current = next;
+        setElapsedTime(next);
+      }
+
+      // Gently re-sync native video if drift exceeds 0.45s
+      if (hasVideo && syncWithVideo && vHandle?.isNative() && !waitingOnVideo && totalDur > 0) {
+        const vDur = vHandle.getDuration();
+        const targetVideoTime = videoCueStart + next;
+        if (vDur > 0 && targetVideoTime < vDur - 0.15) {
+          const drift = Math.abs(vHandle.getCurrentTime() - targetVideoTime);
+          if (drift > 0.45 && now - lastVideoDriftSyncRef.current > 650) {
+            lastVideoDriftSyncRef.current = now;
+            vHandle.seek(targetVideoTime);
+          }
+        }
+      }
+
+      if (prompterMode === 'scroll' && scrollContainerRef.current && totalDur > 0) {
         const container = scrollContainerRef.current;
         const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
         isProgrammaticScrollRef.current = true;
-        container.scrollTop = totalDur > 0 ? (next / totalDur) * maxScroll : 0;
+        container.scrollTop = (next / totalDur) * maxScroll;
         requestAnimationFrame(() => {
           isProgrammaticScrollRef.current = false;
         });
       }
 
-      if (next >= totalDur) {
+      if (totalDur > 0 && next >= totalDur) {
         setIsReading(false);
+        if (hasVideo && syncWithVideo && recorderState === 'idle') {
+          videoRef.current?.pause();
+        }
         rafRef.current = null;
         return;
       }
@@ -308,7 +642,7 @@ export default function ScriptTeleprompter({
         rafRef.current = null;
       }
     };
-  }, [isReading, timeline.totalDuration, prompterMode]);
+  }, [isReading, timeline.totalDuration, prompterMode, hasVideo, syncWithVideo, videoCueStart, recorderState]);
 
   // Sync scroll position when switching between Word Pacer and Smooth Scroll modes
   useEffect(() => {
@@ -355,44 +689,96 @@ export default function ScriptTeleprompter({
     }
   }, [position.tokenIndex, prompterMode, viewTab, elapsedTime]);
 
-  // Sync teleprompter state with VoiceRecorder transitions
+  // Sync teleprompter & video state with VoiceRecorder transitions
   useEffect(() => {
     const prev = prevRecorderStateRef.current;
     prevRecorderStateRef.current = recorderState;
     if (prev === recorderState) return;
 
     if (prev === 'idle' && recorderState === 'recording') {
-      const shouldLink = initiatedFromPrompterRef.current || (syncWithRecorder && hasScript);
+      const shouldLink = initiatedFromPrompterRef.current || (syncWithRecorder && canRunPrompter);
       initiatedFromPrompterRef.current = false;
-      if (shouldLink && hasScript) {
+      if (shouldLink && canRunPrompter) {
         linkedToRecordingRef.current = true;
         clearCountdown();
         setIsCollapsed(false);
         setViewTab('read');
-        if (elapsedRef.current >= timeline.totalDuration) {
+        if (hasScript && elapsedRef.current >= timeline.totalDuration) {
           elapsedRef.current = 0;
           setElapsedTime(0);
           lastScrolledTokenRef.current = -1;
+        }
+        if (hasVideo && syncWithVideo) {
+          videoRef.current?.seek(videoCueStart + elapsedRef.current);
+          videoRef.current?.play();
         }
         setIsReading(true);
       }
     } else if (prev === 'recording' && recorderState === 'paused') {
       if (linkedToRecordingRef.current) {
         setIsReading(false);
+        if (hasVideo && syncWithVideo) {
+          videoRef.current?.pause();
+        }
       }
     } else if (prev === 'paused' && recorderState === 'recording') {
-      if (linkedToRecordingRef.current && hasScript) {
-        if (elapsedRef.current < timeline.totalDuration) {
+      if (linkedToRecordingRef.current && canRunPrompter) {
+        if (!hasScript || elapsedRef.current < timeline.totalDuration) {
           setIsReading(true);
+        }
+        if (hasVideo && syncWithVideo) {
+          videoRef.current?.play();
         }
       }
     } else if ((prev === 'recording' || prev === 'paused') && recorderState === 'idle') {
       if (linkedToRecordingRef.current) {
         setIsReading(false);
         linkedToRecordingRef.current = false;
+        if (hasVideo && syncWithVideo) {
+          videoRef.current?.pause();
+        }
       }
     }
-  }, [recorderState, syncWithRecorder, hasScript, timeline.totalDuration, clearCountdown]);
+  }, [
+    recorderState,
+    syncWithRecorder,
+    canRunPrompter,
+    hasScript,
+    hasVideo,
+    syncWithVideo,
+    videoCueStart,
+    timeline.totalDuration,
+    clearCountdown,
+  ]);
+
+  // Optional review sync: follow WaveSurfer audio playback when idle
+  useEffect(() => {
+    const prevPlaying = prevWaveformPlayingRef.current;
+    const prevSeek = prevWaveformSeekVersionRef.current;
+    prevWaveformPlayingRef.current = waveformPlaying;
+    prevWaveformSeekVersionRef.current = waveformSeekVersion;
+
+    if (!followWaveform || !hasVideo || recorderState !== 'idle' || isReading) return;
+
+    if (waveformSeekVersion !== prevSeek) {
+      videoRef.current?.seek(videoCueStart + waveformTime);
+    }
+    if (!prevPlaying && waveformPlaying) {
+      videoRef.current?.seek(videoCueStart + waveformTime);
+      videoRef.current?.play();
+    } else if (prevPlaying && !waveformPlaying) {
+      videoRef.current?.pause();
+    }
+  }, [
+    followWaveform,
+    hasVideo,
+    recorderState,
+    isReading,
+    waveformPlaying,
+    waveformTime,
+    waveformSeekVersion,
+    videoCueStart,
+  ]);
 
   const resetReading = useCallback(() => {
     clearCountdown();
@@ -403,27 +789,43 @@ export default function ScriptTeleprompter({
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  }, [clearCountdown]);
+    if (hasVideo && syncWithVideo) {
+      videoRef.current?.pause();
+      videoRef.current?.seek(videoCueStart);
+    }
+  }, [clearCountdown, hasVideo, syncWithVideo, videoCueStart]);
 
   const beginActionAfterCountdown = useCallback(
-    async (action: 'read' | 'record' | 'append') => {
-      if (!hasScript) return;
+    async (action: 'read' | RecordMode) => {
+      if (!canRunPrompter) return;
 
-      if (elapsedRef.current >= timeline.totalDuration) {
+      if (hasScript && elapsedRef.current >= timeline.totalDuration) {
         elapsedRef.current = 0;
         setElapsedTime(0);
         lastScrolledTokenRef.current = -1;
         if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTo({ top: 0, behavior: 'auto' });
         }
+      } else if (!hasScript && hasVideo && videoDuration > 0 && videoCueStart + elapsedRef.current >= videoDuration - 0.15) {
+        elapsedRef.current = 0;
+        setElapsedTime(0);
+      }
+
+      if (hasVideo && syncWithVideo) {
+        videoRef.current?.pause();
+        videoRef.current?.seek(videoCueStart + elapsedRef.current);
       }
 
       const execute = async () => {
         if (action === 'read') {
+          if (hasVideo && syncWithVideo) {
+            videoRef.current?.seek(videoCueStart + elapsedRef.current);
+            videoRef.current?.play();
+          }
           setIsReading(true);
         } else {
           initiatedFromPrompterRef.current = true;
-          const started = await onStartRecording(action === 'append');
+          const started = await onStartRecording(action);
           if (!started) {
             initiatedFromPrompterRef.current = false;
           }
@@ -450,11 +852,22 @@ export default function ScriptTeleprompter({
         }
       }, 1000);
     },
-    [hasScript, timeline.totalDuration, countdownSec, clearCountdown, onStartRecording]
+    [
+      canRunPrompter,
+      hasScript,
+      hasVideo,
+      videoDuration,
+      videoCueStart,
+      syncWithVideo,
+      timeline.totalDuration,
+      countdownSec,
+      clearCountdown,
+      onStartRecording,
+    ]
   );
 
   const handleTogglePlay = useCallback(() => {
-    if (!hasScript) return;
+    if (!canRunPrompter) return;
     if (countdown !== null) {
       clearCountdown();
       return;
@@ -471,23 +884,40 @@ export default function ScriptTeleprompter({
 
     if (isReading) {
       setIsReading(false);
+      if (hasVideo && syncWithVideo) {
+        videoRef.current?.pause();
+      }
     } else {
       void beginActionAfterCountdown('read');
     }
   }, [
-    hasScript,
+    canRunPrompter,
     countdown,
     clearCountdown,
     recorderState,
     onPauseRecording,
     onResumeRecording,
     isReading,
+    hasVideo,
+    syncWithVideo,
     beginActionAfterCountdown,
   ]);
 
+  const handleVideoTogglePlay = useCallback(() => {
+    if (viewTab === 'read' && syncWithVideo) {
+      handleTogglePlay();
+      return;
+    }
+    if (videoIsPlaying) {
+      videoRef.current?.pause();
+    } else {
+      videoRef.current?.play();
+    }
+  }, [viewTab, syncWithVideo, handleTogglePlay, videoIsPlaying]);
+
   const handleRecordAndRead = useCallback(
-    (append = false) => {
-      if (!hasScript) return;
+    (mode: RecordMode = 'replace') => {
+      if (!canRunPrompter) return;
       setViewTab('read');
       if (recorderState !== 'idle') return;
       if (countdown !== null) {
@@ -495,9 +925,9 @@ export default function ScriptTeleprompter({
         return;
       }
       setIsReading(false);
-      void beginActionAfterCountdown(append ? 'append' : 'record');
+      void beginActionAfterCountdown(mode);
     },
-    [hasScript, recorderState, countdown, clearCountdown, beginActionAfterCountdown]
+    [canRunPrompter, recorderState, countdown, clearCountdown, beginActionAfterCountdown]
   );
 
   const handleSeekToToken = useCallback(
@@ -511,8 +941,11 @@ export default function ScriptTeleprompter({
         const maxScroll = Math.max(0, scrollContainerRef.current.scrollHeight - scrollContainerRef.current.clientHeight);
         scrollContainerRef.current.scrollTop = (tok.startTime / timeline.totalDuration) * maxScroll;
       }
+      if (hasVideo && syncWithVideo) {
+        videoRef.current?.seek(videoCueStart + tok.startTime);
+      }
     },
-    [timeline, prompterMode]
+    [timeline, prompterMode, hasVideo, syncWithVideo, videoCueStart]
   );
 
   const handleManualScroll = useCallback(() => {
@@ -525,7 +958,10 @@ export default function ScriptTeleprompter({
     const nextTime = ratio * timeline.totalDuration;
     elapsedRef.current = nextTime;
     setElapsedTime(nextTime);
-  }, [prompterMode, isReading, timeline.totalDuration]);
+    if (hasVideo && syncWithVideo) {
+      videoRef.current?.seek(videoCueStart + nextTime);
+    }
+  }, [prompterMode, isReading, timeline.totalDuration, hasVideo, syncWithVideo, videoCueStart]);
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -549,7 +985,7 @@ export default function ScriptTeleprompter({
 
   // Keyboard shortcuts when reading (ignored while typing in form inputs)
   useEffect(() => {
-    if (isCollapsed || viewTab !== 'read' || !hasScript) return;
+    if (isCollapsed || viewTab !== 'read' || !canRunPrompter) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -565,10 +1001,10 @@ export default function ScriptTeleprompter({
       if (e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
-      } else if (e.key === 'ArrowUp') {
+      } else if (e.key === 'ArrowUp' && hasScript) {
         e.preventDefault();
         adjustWpm(5);
-      } else if (e.key === 'ArrowDown') {
+      } else if (e.key === 'ArrowDown' && hasScript) {
         e.preventDefault();
         adjustWpm(-5);
       } else if ((e.key === 'r' || e.key === 'R') && !e.metaKey && !e.ctrlKey && recorderState === 'idle') {
@@ -579,11 +1015,17 @@ export default function ScriptTeleprompter({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isCollapsed, viewTab, hasScript, isFullscreen, handleTogglePlay, adjustWpm, recorderState, resetReading]);
+  }, [isCollapsed, viewTab, canRunPrompter, hasScript, isFullscreen, handleTogglePlay, adjustWpm, recorderState, resetReading]);
 
+  const effectiveTotalDuration =
+    timeline.totalDuration > 0
+      ? timeline.totalDuration
+      : hasVideo && videoDuration > 0
+        ? Math.max(0, videoDuration - videoCueStart)
+        : 0;
   const progressPct =
-    timeline.totalDuration > 0 ? Math.min(100, (elapsedTime / timeline.totalDuration) * 100) : 0;
-  const remainingSec = Math.max(0, timeline.totalDuration - elapsedTime);
+    effectiveTotalDuration > 0 ? Math.min(100, (elapsedTime / effectiveTotalDuration) * 100) : 0;
+  const remainingSec = Math.max(0, effectiveTotalDuration - elapsedTime);
   const activeFont = FONT_SIZES[fontSizeIndex] ?? FONT_SIZES[1];
 
   const isRecActive = recorderState === 'recording' || recorderState === 'paused';
@@ -607,7 +1049,7 @@ export default function ScriptTeleprompter({
               <button
                 type="button"
                 onClick={handleTogglePlay}
-                disabled={!hasScript}
+                disabled={!canRunPrompter}
                 className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all disabled:opacity-40 ${
                   isReading
                     ? 'bg-amber-500 text-white hover:bg-amber-600'
@@ -627,30 +1069,50 @@ export default function ScriptTeleprompter({
 
               <button
                 type="button"
-                onClick={() => handleRecordAndRead(false)}
-                disabled={!hasScript}
+                onClick={() => handleRecordAndRead('replace')}
+                disabled={!canRunPrompter}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white hover:bg-red-700 transition-all disabled:opacity-40 shadow-sm"
-                title="Start voice recording synced with this script"
+                title={
+                  hasVideo && syncWithVideo
+                    ? 'Start a new voiceover recording (Track 1) synced with this video and script'
+                    : 'Start voice recording synced with this script'
+                }
               >
                 <Mic size={15} />
-                {countdown !== null && countdownAction === 'record'
+                {countdown !== null && countdownAction === 'replace'
                   ? `Starting (${countdown})…`
-                  : 'Record & Read'}
+                  : hasVideo && !hasScript
+                    ? 'Record with Video'
+                    : 'Record & Read'}
               </button>
 
               {hasAudio && (
-                <button
-                  type="button"
-                  onClick={() => handleRecordAndRead(true)}
-                  disabled={!hasScript}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-all disabled:opacity-40"
-                  title="Append a new recorded take to the current audio while reading"
-                >
-                  <Mic size={13} />
-                  {countdown !== null && countdownAction === 'append'
-                    ? `Starting (${countdown})…`
-                    : 'Continue & Read'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleRecordAndRead('overlay')}
+                    disabled={!canRunPrompter}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-all disabled:opacity-40"
+                    title="Record your voiceover onto Track 2 (Overlay) while keeping Track 1 (e.g. split video audio) underneath"
+                  >
+                    <Layers size={13} />
+                    {countdown !== null && countdownAction === 'overlay'
+                      ? `Starting (${countdown})…`
+                      : 'Voiceover (Track 2)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRecordAndRead('append')}
+                    disabled={!canRunPrompter}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 transition-all disabled:opacity-40"
+                    title="Append a new recorded take to the current audio while reading"
+                  >
+                    <Mic size={13} />
+                    {countdown !== null && countdownAction === 'append'
+                      ? `Starting (${countdown})…`
+                      : 'Continue & Read'}
+                  </button>
+                </>
               )}
             </>
           ) : (
@@ -840,7 +1302,7 @@ export default function ScriptTeleprompter({
             type="range"
             min={40}
             max={240}
-            step={5}
+            step={1}
             value={wpm}
             onChange={(e) => setWpm(Number(e.target.value))}
             aria-label="Reading pace in words per minute"
@@ -1016,6 +1478,18 @@ export default function ScriptTeleprompter({
                   {formatScriptClock(timeline.totalDuration)} at {wpm} WPM
                 </span>
               )}
+              {hasVideo && (
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-full ${
+                    isFullscreen && darkTheme
+                      ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  }`}
+                >
+                  <Video size={11} />
+                  {videoDuration > 0 ? formatScriptClock(videoDuration) : 'Video'}
+                </span>
+              )}
               {isReading && (
                 <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
                   Reading
@@ -1024,13 +1498,45 @@ export default function ScriptTeleprompter({
             </div>
             {!isFullscreen && (
               <p className="text-xs text-zinc-400">
-                Paste a script, set your reading pace, and follow along while recording
+                Paste a script, optionally add a reference video, and speak along while recording
               </p>
             )}
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Add / Toggle Video Frame */}
+          <button
+            type="button"
+            onClick={() => {
+              if (isCollapsed) {
+                setIsCollapsed(false);
+                setShowVideoPanel(true);
+              } else {
+                setShowVideoPanel((v) => !v);
+              }
+            }}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+              showVideoPanel || hasVideo
+                ? isFullscreen && darkTheme
+                  ? 'bg-indigo-600/25 border-indigo-500/50 text-indigo-200 hover:bg-indigo-600/35'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100'
+                : isFullscreen && darkTheme
+                  ? 'bg-zinc-800 border-zinc-700 text-zinc-300 hover:bg-zinc-700'
+                  : 'bg-white border-zinc-200 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
+            }`}
+            title={
+              showVideoPanel
+                ? 'Hide reference video frame'
+                : hasVideo
+                  ? 'Show loaded reference video frame'
+                  : 'Add a playable video frame to speak along with'
+            }
+          >
+            <Video size={13} />
+            {showVideoPanel ? 'Hide Video' : hasVideo ? 'Show Video' : 'Add Video'}
+          </button>
+
           {/* Edit / Teleprompter switcher */}
           {!isCollapsed && (
             <div
@@ -1062,7 +1568,7 @@ export default function ScriptTeleprompter({
               <button
                 type="button"
                 onClick={() => setViewTab('read')}
-                disabled={!hasScript}
+                disabled={!canRunPrompter}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors disabled:opacity-40 ${
                   viewTab === 'read'
                     ? isFullscreen && darkTheme
@@ -1095,89 +1601,10 @@ export default function ScriptTeleprompter({
 
       {/* Collapsible Body */}
       {!isCollapsed && (
-        <div className={isFullscreen ? 'flex-1 flex flex-col min-h-0' : ''}>
-          {viewTab === 'edit' ? (
-            <div className="p-6 space-y-4">
-              <div className="relative">
-                <textarea
-                  value={scriptText}
-                  onChange={(e) => setScriptText(e.target.value)}
-                  rows={8}
-                  placeholder={`Paste or type your reading script here...\n\nSeparate paragraphs with blank lines for natural breath pauses.\nEm-dashes (—), commas, and periods automatically add gentle pauses. You can also insert custom pauses like [pause 2s].`}
-                  className="w-full p-4 bg-zinc-50 border border-zinc-200 rounded-xl text-sm md:text-base text-zinc-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 resize-y min-h-[160px]"
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-lg text-xs font-medium cursor-pointer transition-colors">
-                    <Upload size={13} />
-                    Import .txt
-                    <input
-                      type="file"
-                      accept=".txt,.md,text/plain,text/markdown"
-                      className="hidden"
-                      onChange={handleImportFile}
-                    />
-                  </label>
-                  {scriptText.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScriptText('');
-                        resetReading();
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-zinc-500 hover:text-red-600 hover:bg-red-50 rounded-lg text-xs font-medium transition-colors"
-                    >
-                      <Trash2 size={13} />
-                      Clear
-                    </button>
-                  )}
-                  <span className="text-xs text-zinc-400">
-                    {hasScript
-                      ? `${timeline.wordCount} words · ${timeline.paragraphs.length} ${
-                          timeline.paragraphs.length === 1 ? 'paragraph' : 'paragraphs'
-                        } · ~${formatScriptClock(timeline.totalDuration)} at ${wpm} WPM`
-                      : 'Tip: Use blank lines for paragraph pauses or [pause 2s] for custom beats'}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {/* Quick pace adjustment even while editing */}
-                  <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs">
-                    <span className="text-zinc-400 font-medium">Pace</span>
-                    <input
-                      type="range"
-                      min={40}
-                      max={240}
-                      step={5}
-                      value={wpm}
-                      onChange={(e) => setWpm(Number(e.target.value))}
-                      aria-label="Reading pace WPM"
-                      className="w-24 h-1 bg-zinc-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
-                    />
-                    <span className="font-mono font-bold text-indigo-600 min-w-[54px] text-right">
-                      {wpm} WPM
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!hasScript}
-                    onClick={() => {
-                      resetReading();
-                      setViewTab('read');
-                    }}
-                    className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    <BookOpen size={15} />
-                    Open Teleprompter
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className={isFullscreen ? 'flex-1 flex flex-col min-h-0' : 'flex flex-col'}>
+        <div className={isFullscreen ? 'flex-1 flex flex-col min-h-0' : 'flex flex-col'}>
+          {/* Prompter Controls & Progress Strip (Teleprompter view only) */}
+          {viewTab === 'read' && (
+            <>
               {renderPrompterControls()}
 
               {/* Progress strip + live clock */}
@@ -1195,24 +1622,28 @@ export default function ScriptTeleprompter({
                 <div className="flex items-center justify-between px-4 py-1.5 text-[11px] font-mono">
                   <div className="flex items-center gap-3">
                     <span className="tabular-nums">
-                      {formatScriptClock(elapsedTime)} / {formatScriptClock(timeline.totalDuration)}
+                      {formatScriptClock(elapsedTime)} / {formatScriptClock(effectiveTotalDuration)}
                     </span>
-                    <span className="opacity-55 tabular-nums">
-                      -{formatScriptClock(remainingSec)} left
-                    </span>
-                    <span className="opacity-55 hidden sm:inline tabular-nums">
-                      Word {Math.min(timeline.wordCount, position.wordsRead)}/{timeline.wordCount}
-                    </span>
+                    {effectiveTotalDuration > 0 && (
+                      <span className="opacity-55 tabular-nums">
+                        -{formatScriptClock(remainingSec)} left
+                      </span>
+                    )}
+                    {hasScript && (
+                      <span className="opacity-55 hidden sm:inline tabular-nums">
+                        Word {Math.min(timeline.wordCount, position.wordsRead)}/{timeline.wordCount}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {position.isPause && isReading && !position.completed && (
+                    {position.isPause && isReading && !position.completed && hasScript && (
                       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-[10px] font-sans font-semibold">
                         <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />
                         {position.token?.isParagraphEnd ? 'Paragraph breath' : 'Pause'}
                       </span>
                     )}
-                    {position.completed && (
+                    {hasScript && position.completed && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-sans font-semibold">
                         <Check size={11} />
                         {isRecActive
@@ -1223,48 +1654,234 @@ export default function ScriptTeleprompter({
                   </div>
                 </div>
               </div>
+            </>
+          )}
 
-              {/* Teleprompter Reading Stage */}
+          {/* Unified Stage: optional Video Reference Frame + (Edit Script OR Teleprompter Reading Stage) */}
+          <div
+            className={
+              showVideoPanel
+                ? videoLayout === 'side'
+                  ? `flex flex-col md:flex-row ${
+                      isFullscreen
+                        ? 'flex-1 min-h-0'
+                        : viewTab === 'read'
+                          ? 'md:h-[440px]'
+                          : ''
+                    }`
+                  : `flex flex-col ${isFullscreen ? 'flex-1 min-h-0' : ''}`
+                : isFullscreen
+                  ? 'flex-1 flex flex-col min-h-0'
+                  : ''
+            }
+          >
+            {showVideoPanel && (
+              <VideoReferenceFrame
+                ref={videoRef}
+                source={videoSource}
+                layout={videoLayout}
+                isFullscreen={isFullscreen}
+                darkTheme={viewTab === 'read' ? darkTheme : false}
+                syncWithVideo={syncWithVideo}
+                cueStart={videoCueStart}
+                hasScript={hasScript}
+                hasAudio={hasAudio}
+                followWaveform={followWaveform}
+                scriptDuration={timeline.totalDuration}
+                muted={videoMuted}
+                volume={videoVolume}
+                onSelectFile={handleSelectVideoFile}
+                onLoadUrl={handleLoadVideoUrl}
+                onClearVideo={handleClearVideo}
+                onClosePanel={() => setShowVideoPanel(false)}
+                onToggleLayout={() => setVideoLayout((l) => (l === 'side' ? 'top' : 'side'))}
+                onToggleSyncWithVideo={() => setSyncWithVideo((s) => !s)}
+                onToggleFollowWaveform={() => setFollowWaveform((f) => !f)}
+                onMutedChange={setVideoMuted}
+                onVolumeChange={setVideoVolume}
+                onCueStartChange={handleCueStartChange}
+                onFitPaceToVideo={handleFitPaceToVideo}
+                onTogglePlay={handleVideoTogglePlay}
+                onUserSeek={handleUserSeekVideo}
+                onDurationChange={setVideoDuration}
+                onPlayingChange={setVideoIsPlaying}
+                onTimeUpdate={() => {
+                  /* live scrubber time is tracked internally by VideoReferenceFrame */
+                }}
+                onEnded={() => {
+                  if (!hasScript && recorderState === 'idle') {
+                    setIsReading(false);
+                  }
+                }}
+                isSplittingAudio={isSplittingAudio}
+                splitAudioInfo={
+                  splitAudio ? { duration: splitAudio.duration, fileName: splitAudio.fileName } : null
+                }
+                splitAudioError={splitAudioError}
+                isExportingVideo={isExportingVideo}
+                videoExportProgress={videoExportProgress}
+                videoExportError={videoExportError}
+                onSplitAudio={() => {
+                  void handleSplitAudio();
+                }}
+                onLoadSplitToTrack1={handleLoadSplitToTrack1}
+                onLoadSplitToTrack2={handleLoadSplitToTrack2}
+                onDownloadSplitAudio={handleDownloadSplitAudio}
+                onExportVideoWithVoiceover={() => {
+                  void handleExportVideoWithVoiceover();
+                }}
+                onCancelVideoExport={handleCancelVideoExport}
+              />
+            )}
+
+            {viewTab === 'edit' ? (
+              <div className="p-6 space-y-4 min-w-0 flex-1">
+                <div className="relative">
+                  <textarea
+                    value={scriptText}
+                    onChange={(e) => setScriptText(e.target.value)}
+                    rows={8}
+                    placeholder={`Paste or type your reading script here...\n\nSeparate paragraphs with blank lines for natural breath pauses.\nEm-dashes (—), commas, and periods automatically add gentle pauses. You can also insert custom pauses like [pause 2s].`}
+                    className="w-full p-4 bg-zinc-50 border border-zinc-200 rounded-xl text-sm md:text-base text-zinc-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 resize-y min-h-[160px]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 rounded-lg text-xs font-medium cursor-pointer transition-colors">
+                      <Upload size={13} />
+                      Import .txt
+                      <input
+                        type="file"
+                        accept=".txt,.md,text/plain,text/markdown"
+                        className="hidden"
+                        onChange={handleImportFile}
+                      />
+                    </label>
+                    {!showVideoPanel && (
+                      <button
+                        type="button"
+                        onClick={() => setShowVideoPanel(true)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-medium transition-colors"
+                      >
+                        <Video size={13} />
+                        {hasVideo ? 'Show Video Frame' : 'Add Video Frame'}
+                      </button>
+                    )}
+                    {scriptText.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScriptText('');
+                          resetReading();
+                        }}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-zinc-500 hover:text-red-600 hover:bg-red-50 rounded-lg text-xs font-medium transition-colors"
+                      >
+                        <Trash2 size={13} />
+                        Clear
+                      </button>
+                    )}
+                    <span className="text-xs text-zinc-400">
+                      {hasScript
+                        ? `${timeline.wordCount} words · ${timeline.paragraphs.length} ${
+                            timeline.paragraphs.length === 1 ? 'paragraph' : 'paragraphs'
+                          } · ~${formatScriptClock(timeline.totalDuration)} at ${wpm} WPM`
+                        : 'Tip: Use blank lines for paragraph pauses or [pause 2s] for custom beats'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {/* Quick pace adjustment even while editing */}
+                    <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-lg text-xs">
+                      <span className="text-zinc-400 font-medium">Pace</span>
+                      <input
+                        type="range"
+                        min={40}
+                        max={240}
+                        step={1}
+                        value={wpm}
+                        onChange={(e) => setWpm(Number(e.target.value))}
+                        aria-label="Reading pace WPM"
+                        className="w-24 h-1 bg-zinc-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                      />
+                      <span className="font-mono font-bold text-indigo-600 min-w-[54px] text-right">
+                        {wpm} WPM
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!canRunPrompter}
+                      onClick={() => {
+                        resetReading();
+                        setViewTab('read');
+                      }}
+                      className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <BookOpen size={15} />
+                      Open Teleprompter
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Teleprompter Reading Stage */
               <div
-                className={`relative ${
-                  isFullscreen ? 'flex-1 min-h-0' : 'h-[340px] md:h-[400px]'
+                className={`relative min-w-0 flex-1 ${
+                  isFullscreen
+                    ? 'min-h-0'
+                    : showVideoPanel && videoLayout === 'side'
+                      ? 'h-[340px] md:h-full'
+                      : 'h-[340px] md:h-[400px]'
                 } ${darkTheme ? 'bg-zinc-950 text-zinc-100' : 'bg-white text-zinc-900'}`}
               >
                 {/* Reading eye-line indicator */}
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-x-0 top-[36%] -translate-y-1/2 z-10 flex items-center ${
-                    prompterMode === 'scroll' ? 'opacity-100' : 'opacity-45'
-                  }`}
-                >
-                  <div className="w-2.5 h-5 rounded-r bg-indigo-500" />
+                {hasScript && (
                   <div
-                    className={`flex-1 border-t border-dashed ${
-                      darkTheme ? 'border-indigo-400/25' : 'border-indigo-500/25'
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-x-0 top-[36%] -translate-y-1/2 z-10 flex items-center ${
+                      prompterMode === 'scroll' ? 'opacity-100' : 'opacity-45'
                     }`}
-                  />
-                  <div className="w-2.5 h-5 rounded-l bg-indigo-500" />
-                </div>
+                  >
+                    <div className="w-2.5 h-5 rounded-r bg-indigo-500" />
+                    <div
+                      className={`flex-1 border-t border-dashed ${
+                        darkTheme ? 'border-indigo-400/25' : 'border-indigo-500/25'
+                      }`}
+                    />
+                    <div className="w-2.5 h-5 rounded-l bg-indigo-500" />
+                  </div>
+                )}
 
                 {/* Top & bottom subtle vignette fades */}
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-x-0 top-0 h-10 z-10 bg-gradient-to-b ${
-                    darkTheme ? 'from-zinc-950 to-transparent' : 'from-white to-transparent'
-                  }`}
-                />
-                <div
-                  aria-hidden="true"
-                  className={`pointer-events-none absolute inset-x-0 bottom-0 h-12 z-10 bg-gradient-to-t ${
-                    darkTheme ? 'from-zinc-950 to-transparent' : 'from-white to-transparent'
-                  }`}
-                />
+                {hasScript && (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute inset-x-0 top-0 h-10 z-10 bg-gradient-to-b ${
+                        darkTheme ? 'from-zinc-950 to-transparent' : 'from-white to-transparent'
+                      }`}
+                    />
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute inset-x-0 bottom-0 h-12 z-10 bg-gradient-to-t ${
+                        darkTheme ? 'from-zinc-950 to-transparent' : 'from-white to-transparent'
+                      }`}
+                    />
+                  </>
+                )}
 
                 {/* Countdown Overlay */}
                 {countdown !== null && (
                   <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/65 backdrop-blur-xs">
                     <p className="text-xs font-semibold uppercase tracking-widest text-indigo-300 mb-2">
-                      {countdownAction === 'read' ? 'Reading starts in' : 'Recording & reading starts in'}
+                      {countdownAction === 'read'
+                        ? hasVideo && syncWithVideo
+                          ? 'Video & reading starts in'
+                          : 'Reading starts in'
+                        : hasVideo && syncWithVideo
+                          ? 'Recording, video & reading starts in'
+                          : 'Recording & reading starts in'}
                     </p>
                     <div className="text-7xl font-bold font-mono text-white tabular-nums">
                       {countdown}
@@ -1279,136 +1896,170 @@ export default function ScriptTeleprompter({
                   </div>
                 )}
 
-                {/* Scrollable Script Text */}
-                <div
-                  ref={scrollContainerRef}
-                  onScroll={handleManualScroll}
-                  style={{ colorScheme: darkTheme ? 'dark' : 'light' }}
-                  className={`h-full overflow-y-auto px-6 md:px-12 ${
-                    prompterMode === 'scroll' ? 'pt-[28%] pb-[55%]' : 'pt-14 pb-44'
-                  }`}
-                >
-                  <div className={`max-w-3xl mx-auto space-y-6 ${activeFont.className}`}>
-                    {timeline.paragraphs.map((para) => (
-                      <p key={para.index} className="tracking-tight">
-                        {para.lines.map((lineTokens, lineIdx) => (
-                          <React.Fragment key={lineIdx}>
-                            {lineTokens.map((tok, i) => {
-                              const isCurrent =
-                                prompterMode === 'pacer' &&
-                                !position.completed &&
-                                position.tokenIndex === tok.index &&
-                                (isReading || elapsedTime > 0);
-                              const isPast =
-                                prompterMode === 'pacer' &&
-                                (position.completed ||
-                                  (elapsedTime > 0 && tok.index < position.tokenIndex));
+                {/* Scrollable Script Text (or script-free video prompt) */}
+                {hasScript ? (
+                  <div
+                    ref={scrollContainerRef}
+                    onScroll={handleManualScroll}
+                    style={{ colorScheme: darkTheme ? 'dark' : 'light' }}
+                    className={`h-full overflow-y-auto px-6 md:px-10 ${
+                      prompterMode === 'scroll' ? 'pt-[28%] pb-[55%]' : 'pt-14 pb-44'
+                    }`}
+                  >
+                    <div className={`max-w-3xl mx-auto space-y-6 ${activeFont.className}`}>
+                      {timeline.paragraphs.map((para) => (
+                        <p key={para.index} className="tracking-tight">
+                          {para.lines.map((lineTokens, lineIdx) => (
+                            <React.Fragment key={lineIdx}>
+                              {lineTokens.map((tok, i) => {
+                                const isCurrent =
+                                  prompterMode === 'pacer' &&
+                                  !position.completed &&
+                                  position.tokenIndex === tok.index &&
+                                  (isReading || elapsedTime > 0);
+                                const isPast =
+                                  prompterMode === 'pacer' &&
+                                  (position.completed ||
+                                    (elapsedTime > 0 && tok.index < position.tokenIndex));
 
-                              const isActiveWord = isCurrent && !position.isPause && tok.kind === 'word';
-                              const isActivePauseBeat =
-                                isCurrent && (position.isPause || tok.kind !== 'word');
+                                const isActiveWord = isCurrent && !position.isPause && tok.kind === 'word';
+                                const isActivePauseBeat =
+                                  isCurrent && (position.isPause || tok.kind !== 'word');
 
-                              let tokenClass = '';
-                              if (prompterMode === 'pacer') {
-                                if (tok.kind === 'pause') {
-                                  tokenClass = isActivePauseBeat
-                                    ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/60'
-                                    : darkTheme
-                                      ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-800 text-zinc-400'
-                                      : 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-100 text-zinc-500';
-                                } else if (tok.kind === 'dash') {
-                                  tokenClass = isActivePauseBeat
-                                    ? darkTheme
-                                      ? 'rounded px-1 bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50 transition-colors duration-100'
-                                      : 'rounded px-1 bg-amber-100 text-amber-900 ring-1 ring-amber-300 transition-colors duration-100'
-                                    : isPast
-                                      ? darkTheme
-                                        ? 'px-1 text-zinc-600'
-                                        : 'px-1 text-zinc-400'
+                                let tokenClass = '';
+                                if (prompterMode === 'pacer') {
+                                  if (tok.kind === 'pause') {
+                                    tokenClass = isActivePauseBeat
+                                      ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/60'
                                       : darkTheme
-                                        ? 'px-1 text-zinc-400'
-                                        : 'px-1 text-zinc-500';
-                                } else if (isActiveWord) {
-                                  tokenClass = darkTheme
-                                    ? 'rounded-md px-1 bg-indigo-500/35 text-white ring-1 ring-indigo-400/70 transition-colors duration-75'
-                                    : 'rounded-md px-1 bg-indigo-100 text-indigo-950 ring-1 ring-indigo-300 transition-colors duration-75';
-                                } else if (isActivePauseBeat) {
-                                  // Just finished speaking this word; holding punctuation or paragraph breath
-                                  tokenClass = darkTheme
-                                    ? 'rounded-md px-1 bg-indigo-500/15 text-indigo-200 transition-colors duration-100'
-                                    : 'rounded-md px-1 bg-indigo-50 text-indigo-800 transition-colors duration-100';
-                                } else if (isPast) {
-                                  tokenClass = darkTheme ? 'px-1 text-zinc-500' : 'px-1 text-zinc-400';
+                                        ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-800 text-zinc-400'
+                                        : 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-100 text-zinc-500';
+                                  } else if (tok.kind === 'dash') {
+                                    tokenClass = isActivePauseBeat
+                                      ? darkTheme
+                                        ? 'rounded px-1 bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/50 transition-colors duration-100'
+                                        : 'rounded px-1 bg-amber-100 text-amber-900 ring-1 ring-amber-300 transition-colors duration-100'
+                                      : isPast
+                                        ? darkTheme
+                                          ? 'px-1 text-zinc-600'
+                                          : 'px-1 text-zinc-400'
+                                        : darkTheme
+                                          ? 'px-1 text-zinc-400'
+                                          : 'px-1 text-zinc-500';
+                                  } else if (isActiveWord) {
+                                    tokenClass = darkTheme
+                                      ? 'rounded-md px-1 bg-indigo-500/35 text-white ring-1 ring-indigo-400/70 transition-colors duration-75'
+                                      : 'rounded-md px-1 bg-indigo-100 text-indigo-950 ring-1 ring-indigo-300 transition-colors duration-75';
+                                  } else if (isActivePauseBeat) {
+                                    // Just finished speaking this word; holding punctuation or paragraph breath
+                                    tokenClass = darkTheme
+                                      ? 'rounded-md px-1 bg-indigo-500/15 text-indigo-200 transition-colors duration-100'
+                                      : 'rounded-md px-1 bg-indigo-50 text-indigo-800 transition-colors duration-100';
+                                  } else if (isPast) {
+                                    tokenClass = darkTheme ? 'px-1 text-zinc-500' : 'px-1 text-zinc-400';
+                                  } else {
+                                    tokenClass = darkTheme ? 'px-1 text-zinc-100' : 'px-1 text-zinc-800';
+                                  }
                                 } else {
-                                  tokenClass = darkTheme ? 'px-1 text-zinc-100' : 'px-1 text-zinc-800';
+                                  tokenClass =
+                                    tok.kind === 'pause'
+                                      ? darkTheme
+                                        ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-800 text-zinc-400'
+                                        : 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-100 text-zinc-500'
+                                      : darkTheme
+                                        ? 'px-1 text-zinc-100'
+                                        : 'px-1 text-zinc-800';
                                 }
-                              } else {
-                                tokenClass =
-                                  tok.kind === 'pause'
-                                    ? darkTheme
-                                      ? 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-800 text-zinc-400'
-                                      : 'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-mono align-middle bg-zinc-100 text-zinc-500'
-                                    : darkTheme
-                                      ? 'px-1 text-zinc-100'
-                                      : 'px-1 text-zinc-800';
-                              }
 
-                              return (
-                                <React.Fragment key={tok.index}>
-                                  <span
-                                    ref={(node) => {
-                                      if (node) tokenElsRef.current.set(tok.index, node);
-                                      else tokenElsRef.current.delete(tok.index);
-                                    }}
-                                    onClick={() => handleSeekToToken(tok.index)}
-                                    className={`cursor-pointer hover:underline decoration-indigo-400/50 underline-offset-4 ${tokenClass}`}
-                                    title="Click to jump here"
-                                  >
-                                    {tok.text}
-                                  </span>
-                                  {isActivePauseBeat && tok.isParagraphEnd && (
+                                return (
+                                  <React.Fragment key={tok.index}>
                                     <span
-                                      aria-hidden="true"
-                                      className="inline-block ml-2 align-middle w-2 h-2 rounded-full bg-indigo-400 animate-pulse"
-                                    />
-                                  )}
-                                  {i < lineTokens.length - 1 ? ' ' : ''}
-                                </React.Fragment>
-                              );
-                            })}
-                            {lineIdx < para.lines.length - 1 && <br />}
-                          </React.Fragment>
-                        ))}
-                      </p>
-                    ))}
+                                      ref={(node) => {
+                                        if (node) tokenElsRef.current.set(tok.index, node);
+                                        else tokenElsRef.current.delete(tok.index);
+                                      }}
+                                      onClick={() => handleSeekToToken(tok.index)}
+                                      className={`cursor-pointer hover:underline decoration-indigo-400/50 underline-offset-4 ${tokenClass}`}
+                                      title="Click to jump here"
+                                    >
+                                      {tok.text}
+                                    </span>
+                                    {isActivePauseBeat && tok.isParagraphEnd && (
+                                      <span
+                                        aria-hidden="true"
+                                        className="inline-block ml-2 align-middle w-2 h-2 rounded-full bg-indigo-400 animate-pulse"
+                                      />
+                                    )}
+                                    {i < lineTokens.length - 1 ? ' ' : ''}
+                                  </React.Fragment>
+                                );
+                              })}
+                              {lineIdx < para.lines.length - 1 && <br />}
+                            </React.Fragment>
+                          ))}
+                        </p>
+                      ))}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="h-full flex flex-col items-center justify-center p-8 text-center gap-3">
+                    <FileText size={28} className={darkTheme ? 'text-zinc-600' : 'text-zinc-300'} />
+                    <p className={`text-sm font-medium ${darkTheme ? 'text-zinc-300' : 'text-zinc-700'}`}>
+                      No script pasted yet
+                    </p>
+                    <p className={`text-xs max-w-xs ${darkTheme ? 'text-zinc-500' : 'text-zinc-500'}`}>
+                      You can speak along freely with the video right now, or paste a script to follow word-by-word.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isFullscreen) setIsFullscreen(false);
+                        setViewTab('edit');
+                      }}
+                      className="mt-1 flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold transition-colors"
+                    >
+                      <Edit3 size={13} />
+                      Add Script
+                    </button>
+                  </div>
+                )}
               </div>
+            )}
+          </div>
 
-              {/* Compact Footer Hints */}
-              <div
-                className={`px-4 py-2 text-[11px] border-t flex flex-wrap items-center justify-between gap-2 ${
-                  darkTheme
-                    ? 'bg-zinc-900 border-zinc-800 text-zinc-400'
-                    : 'bg-zinc-50 border-zinc-200 text-zinc-500'
-                }`}
+          {/* Compact Footer Hints (Teleprompter view only) */}
+          {viewTab === 'read' && (
+            <div
+              className={`px-4 py-2 text-[11px] border-t flex flex-wrap items-center justify-between gap-2 ${
+                darkTheme
+                  ? 'bg-zinc-900 border-zinc-800 text-zinc-400'
+                  : 'bg-zinc-50 border-zinc-200 text-zinc-500'
+              }`}
+            >
+              <span>
+                {hasScript ? (
+                  <>
+                    Click any word to jump &middot; <kbd className="font-mono">Space</kbd> play/pause &middot;{' '}
+                    <kbd className="font-mono">&uarr;/&darr;</kbd> pace &plusmn;5 WPM &middot;{' '}
+                    <kbd className="font-mono">R</kbd> reset
+                  </>
+                ) : (
+                  <>
+                    <kbd className="font-mono">Space</kbd> play/pause video &middot;{' '}
+                    <kbd className="font-mono">R</kbd> reset to cue
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isFullscreen) setIsFullscreen(false);
+                  setViewTab('edit');
+                }}
+                className="text-indigo-400 hover:text-indigo-300 font-medium"
               >
-                <span>
-                  Click any word to jump &middot; <kbd className="font-mono">Space</kbd> play/pause &middot;{' '}
-                  <kbd className="font-mono">&uarr;/&darr;</kbd> pace &plusmn;5 WPM &middot;{' '}
-                  <kbd className="font-mono">R</kbd> reset
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isFullscreen) setIsFullscreen(false);
-                    setViewTab('edit');
-                  }}
-                  className="text-indigo-400 hover:text-indigo-300 font-medium"
-                >
-                  Edit text
-                </button>
-              </div>
+                {hasScript ? 'Edit text' : 'Add script'}
+              </button>
             </div>
           )}
         </div>

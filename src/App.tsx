@@ -43,10 +43,11 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { audioBufferToWav } from './utils/audio';
+import { exportVideoWithAudio } from './utils/videoAudio';
 import { readStoredUser, persistUser, clearUser, sendMagicLink, verifyMagicToken, type AuthUser, type AuthStatus } from './lib/auth';
 import ImpersonationBar from './components/ImpersonationBar';
 import DeployBadge from './components/DeployBadge';
-import ScriptTeleprompter, { type RecorderState } from './components/ScriptTeleprompter';
+import ScriptTeleprompter, { type RecorderState, type RecordMode } from './components/ScriptTeleprompter';
 
 const PORTFOLIO_API = 'https://audio-portfolio-worker.torarnehave.workers.dev';
 const UPLOAD_API = 'https://norwegian-transcription-worker.torarnehave.workers.dev';
@@ -1043,7 +1044,7 @@ const PortfolioBrowser = ({ email, token, isSuperadmin, onSelect }: {
 
 /* ── Voice Recorder ── */
 interface VoiceRecorderHandle {
-  start: (append?: boolean) => Promise<boolean>;
+  start: (mode?: RecordMode) => Promise<boolean>;
   pause: () => void;
   resume: () => void;
   stop: () => void;
@@ -1053,14 +1054,15 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
   onRecordingComplete: (blob: Blob) => void;
   hasAudio: boolean;
   onAppendRecording: (blob: Blob) => void;
+  onOverlayRecording: (blob: Blob) => void;
   onStateChange?: (state: RecorderState) => void;
   onTimeChange?: (seconds: number) => void;
-}>(({ onRecordingComplete, hasAudio, onAppendRecording, onStateChange, onTimeChange }, ref) => {
+}>(({ onRecordingComplete, hasAudio, onAppendRecording, onOverlayRecording, onStateChange, onTimeChange }, ref) => {
   const [recorderState, setRecorderState] = useState<RecorderState>('idle');
   const [recordingTime, setRecordingTime] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
-  const [isAppendMode, setIsAppendMode] = useState(false);
-  const isAppendModeRef = useRef(false);
+  const [recordMode, setRecordMode] = useState<RecordMode>('replace');
+  const recordModeRef = useRef<RecordMode>('replace');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1090,11 +1092,11 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
     }
   };
 
-  const startRecording = async (append = false): Promise<boolean> => {
+  const startRecording = async (mode: RecordMode = 'replace'): Promise<boolean> => {
     try {
       setMicError(null);
-      isAppendModeRef.current = append;
-      setIsAppendMode(append);
+      recordModeRef.current = mode;
+      setRecordMode(mode);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
 
@@ -1124,13 +1126,15 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
         // Stop all mic tracks
         stream.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
-        const wasAppend = isAppendModeRef.current;
-        isAppendModeRef.current = false;
+        const finishedMode = recordModeRef.current;
+        recordModeRef.current = 'replace';
         setRecorderState('idle');
         setRecordingTime(0);
-        setIsAppendMode(false);
-        if (wasAppend) {
+        setRecordMode('replace');
+        if (finishedMode === 'append') {
           onAppendRecording(blob);
+        } else if (finishedMode === 'overlay') {
+          onOverlayRecording(blob);
         } else {
           onRecordingComplete(blob);
         }
@@ -1144,8 +1148,8 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
       return true;
     } catch (err) {
       console.error('Mic access error:', err);
-      isAppendModeRef.current = false;
-      setIsAppendMode(false);
+      recordModeRef.current = 'replace';
+      setRecordMode('replace');
       setMicError('Microphone access denied. Please allow mic permissions.');
       return false;
     }
@@ -1174,7 +1178,7 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
   };
 
   useImperativeHandle(ref, () => ({
-    start: (append = false) => startRecording(append),
+    start: (mode: RecordMode = 'replace') => startRecording(mode),
     pause: pauseRecording,
     resume: resumeRecording,
     stop: stopRecording,
@@ -1191,17 +1195,13 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
     };
   }, []);
 
-  const startAppendRecording = () => {
-    void startRecording(true);
-  };
-
   if (recorderState === 'idle') {
     return (
       <div>
         <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">Record Voice</label>
         <button
           type="button"
-          onClick={() => { void startRecording(false); }}
+          onClick={() => { void startRecording('replace'); }}
           className="flex items-center justify-center w-full h-11 px-4 bg-zinc-50 border-2 border-dashed border-zinc-200 rounded-lg cursor-pointer hover:border-red-400 hover:bg-red-50/30 transition-all group"
         >
           <div className="flex items-center gap-2 text-zinc-500 group-hover:text-red-600">
@@ -1210,16 +1210,30 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
           </div>
         </button>
         {hasAudio && (
-          <button
-            type="button"
-            onClick={startAppendRecording}
-            className="flex items-center justify-center w-full h-9 mt-2 px-4 bg-indigo-50 border border-indigo-200 rounded-lg cursor-pointer hover:bg-indigo-100 transition-all group"
-          >
-            <div className="flex items-center gap-2 text-indigo-500 group-hover:text-indigo-700">
-              <Mic size={14} />
-              <span className="text-xs font-medium">Continue Recording</span>
-            </div>
-          </button>
+          <div className="grid grid-cols-2 gap-1.5 mt-2">
+            <button
+              type="button"
+              onClick={() => { void startRecording('overlay'); }}
+              className="flex items-center justify-center h-9 px-2.5 bg-emerald-50 border border-emerald-200 rounded-lg cursor-pointer hover:bg-emerald-100 transition-all group"
+              title="Record voiceover on Track 2 (Overlay) over Track 1"
+            >
+              <div className="flex items-center gap-1.5 text-emerald-600 group-hover:text-emerald-700">
+                <Layers size={13} />
+                <span className="text-xs font-medium truncate">Voiceover (T2)</span>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => { void startRecording('append'); }}
+              className="flex items-center justify-center h-9 px-2.5 bg-indigo-50 border border-indigo-200 rounded-lg cursor-pointer hover:bg-indigo-100 transition-all group"
+              title="Append new recording to the end of Track 1"
+            >
+              <div className="flex items-center gap-1.5 text-indigo-500 group-hover:text-indigo-700">
+                <Mic size={13} />
+                <span className="text-xs font-medium truncate">Continue</span>
+              </div>
+            </button>
+          </div>
         )}
         {micError && (
           <div className="mt-2 flex items-center gap-1 text-xs text-red-500">
@@ -1241,7 +1255,13 @@ const VoiceRecorder = forwardRef<VoiceRecorderHandle, {
           {formatRecTime(recordingTime)}
         </span>
         <span className="text-xs text-red-400 uppercase font-semibold">
-          {recorderState === 'paused' ? 'Paused' : isAppendMode ? 'Appending' : 'Recording'}
+          {recorderState === 'paused'
+            ? 'Paused'
+            : recordMode === 'append'
+              ? 'Appending'
+              : recordMode === 'overlay'
+                ? 'Track 2'
+                : 'Recording'}
         </span>
         <div className="ml-auto flex items-center gap-2">
           {recorderState === 'recording' ? (
@@ -1431,6 +1451,7 @@ export default function App() {
   const [zoom, setZoom] = useState(10);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
+  const [waveformSeekVersion, setWaveformSeekVersion] = useState(0);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [inputUrl, setInputUrl] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -1482,8 +1503,8 @@ export default function App() {
   const [recorderState, setRecorderState] = useState<RecorderState>('idle');
   const [recordingTime, setRecordingTime] = useState(0);
 
-  const handleStartSyncedRecording = useCallback(async (append = false) => {
-    return (await voiceRecorderRef.current?.start(append)) ?? false;
+  const handleStartSyncedRecording = useCallback(async (mode: RecordMode = 'replace') => {
+    return (await voiceRecorderRef.current?.start(mode)) ?? false;
   }, []);
 
   const handlePauseSyncedRecording = useCallback(() => {
@@ -1594,9 +1615,29 @@ export default function App() {
   const handleRecordingComplete = (blob: Blob) => {
     const url = URL.createObjectURL(blob);
     setAudioUrl(url);
+    setSourceFile(null);
     setLoadedRecordingId(null);
     setLoadedRecordingName('Voice Recording');
     initWaveSurfer(url);
+  };
+
+  const loadTrack2FromUrl = useCallback((url: string) => {
+    if (wavesurfer2.current) {
+      wavesurfer2.current.destroy();
+      wavesurfer2.current = null;
+    }
+    setTrack2Url(url);
+    setTrack2Volume(1);
+    setTrack2Muted(false);
+  }, []);
+
+  const handleOverlayRecording = (blob: Blob) => {
+    if (!audioUrl) {
+      handleRecordingComplete(blob);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    loadTrack2FromUrl(url);
   };
 
   const handleAppendRecording = async (newBlob: Blob) => {
@@ -1740,6 +1781,8 @@ export default function App() {
     ws.on('pause', () => setIsPlaying(false));
     ws.on('timeupdate', (time) => setCurrentTime(time));
     ws.on('seeking', (time) => {
+      setCurrentTime(time);
+      setWaveformSeekVersion((v) => v + 1);
       // Sync Track 2 position when user seeks on Track 1
       if (wavesurfer2.current) {
         wavesurfer2.current.setTime(time);
@@ -1763,6 +1806,93 @@ export default function App() {
 
     wavesurfer.current = ws;
   }, []);
+
+  const handleSplitVideoAudioToTrack1 = useCallback((blob: Blob, displayName: string) => {
+    const url = URL.createObjectURL(blob);
+    setAudioUrl(url);
+    setSourceFile(null);
+    setLoadedRecordingId(null);
+    setLoadedRecordingName(displayName);
+    initWaveSurfer(url);
+    setSaveMessage('Audio split from video into Track 1 (Main).');
+    setTimeout(() => setSaveMessage(null), 3500);
+  }, [initWaveSurfer]);
+
+  const handleSplitVideoAudioToTrack2 = useCallback((blob: Blob) => {
+    const url = URL.createObjectURL(blob);
+    loadTrack2FromUrl(url);
+    setSaveMessage('Audio split from video into Track 2 (Overlay).');
+    setTimeout(() => setSaveMessage(null), 3500);
+  }, [loadTrack2FromUrl]);
+
+  const handleExportVideoWithAudio = useCallback(
+    async (
+      videoUrl: string,
+      videoLabel: string,
+      cueStart: number,
+      signal: AbortSignal,
+      onProgress: (percent: number, elapsed: number, total: number) => void
+    ) => {
+      if (!audioUrl) throw new Error('Load or record audio before exporting video with voiceover.');
+
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const audioCtx: AudioContext = new AudioCtx();
+      let finalBuffer: AudioBuffer | null = null;
+
+      try {
+        const res1 = await fetchAudio(audioUrl);
+        const ab1 = await res1.arrayBuffer();
+        const buf1 = await audioCtx.decodeAudioData(ab1);
+        const vol1 = isMuted ? 0 : volume;
+
+        if (track2Url) {
+          const res2 = await fetchAudio(track2Url);
+          const ab2 = await res2.arrayBuffer();
+          const buf2 = await audioCtx.decodeAudioData(ab2);
+          const vol2 = track2Muted ? 0 : track2Volume;
+          finalBuffer = mixTwoBuffers(audioCtx, buf1, buf2, vol1, vol2);
+        } else if (vol1 <= 0) {
+          finalBuffer = null;
+        } else if (vol1 !== 1) {
+          const scaled = audioCtx.createBuffer(buf1.numberOfChannels, buf1.length, buf1.sampleRate);
+          for (let ch = 0; ch < buf1.numberOfChannels; ch++) {
+            const src = buf1.getChannelData(ch);
+            const dst = scaled.getChannelData(ch);
+            for (let i = 0; i < buf1.length; i++) {
+              dst[i] = Math.max(-1, Math.min(1, src[i] * vol1));
+            }
+          }
+          finalBuffer = scaled;
+        } else {
+          finalBuffer = buf1;
+        }
+      } finally {
+        await audioCtx.close().catch(() => { /* ignore */ });
+      }
+
+      const result = await exportVideoWithAudio({
+        videoUrl,
+        videoLabel,
+        audioBuffer: finalBuffer,
+        cueStart,
+        signal,
+        onProgress,
+      });
+
+      const downloadUrl = URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = result.fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(downloadUrl), 5000);
+
+      setSaveMessage(`Exported ${result.fileName}`);
+      setTimeout(() => setSaveMessage(null), 4000);
+    },
+    [audioUrl, track2Url, isMuted, volume, track2Muted, track2Volume]
+  );
 
   const initWaveSurfer2 = useCallback((url: string) => {
     if (!waveformRef2.current) return;
@@ -1860,10 +1990,9 @@ export default function App() {
     const file = e.target.files?.[0];
     if (file) {
       const url = URL.createObjectURL(file);
-      setTrack2Url(url);
-      // Don't call initWaveSurfer2 here — the ref div isn't mounted yet.
-      // A useEffect below will init after React re-renders the DOM.
+      loadTrack2FromUrl(url);
     }
+    e.target.value = '';
   };
 
   // Initialize Track 2 WaveSurfer after the DOM has rendered the container
@@ -1910,6 +2039,8 @@ export default function App() {
   const stopAudio = () => {
     wavesurfer.current?.stop();
     wavesurfer2.current?.stop();
+    setCurrentTime(0);
+    setWaveformSeekVersion((v) => v + 1);
   };
 
   const toggleMute = () => {
@@ -2645,6 +2776,7 @@ export default function App() {
                 onRecordingComplete={handleRecordingComplete}
                 hasAudio={!!audioUrl}
                 onAppendRecording={handleAppendRecording}
+                onOverlayRecording={handleOverlayRecording}
                 onStateChange={setRecorderState}
                 onTimeChange={setRecordingTime}
               />
@@ -2660,6 +2792,12 @@ export default function App() {
             onPauseRecording={handlePauseSyncedRecording}
             onResumeRecording={handleResumeSyncedRecording}
             onStopRecording={handleStopSyncedRecording}
+            onSplitVideoAudioToTrack1={handleSplitVideoAudioToTrack1}
+            onSplitVideoAudioToTrack2={handleSplitVideoAudioToTrack2}
+            onExportVideoWithAudio={handleExportVideoWithAudio}
+            waveformPlaying={isPlaying}
+            waveformTime={currentTime}
+            waveformSeekVersion={waveformSeekVersion}
           />
 
           {/* Waveform Section */}
