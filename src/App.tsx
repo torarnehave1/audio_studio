@@ -42,7 +42,14 @@ import {
   Copy
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { audioBufferToWav } from './utils/audio';
+import {
+  audioBufferToWav,
+  audioBufferToMp3,
+  estimateAudioSizeBytes,
+  formatFileSize,
+  SAVE_AUDIO_PRESETS,
+  type SaveAudioFormat,
+} from './utils/audio';
 import { exportVideoWithAudio } from './utils/videoAudio';
 import { readStoredUser, persistUser, clearUser, sendMagicLink, verifyMagicToken, type AuthUser, type AuthStatus } from './lib/auth';
 import ImpersonationBar from './components/ImpersonationBar';
@@ -1481,6 +1488,9 @@ export default function App() {
   // Save dialog state
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [saveStage, setSaveStage] = useState<'decoding' | 'encoding' | 'uploading' | null>(null);
+  const [saveFormat, setSaveFormat] = useState<SaveAudioFormat>('mp3-standard');
+  const [audioMeta, setAudioMeta] = useState<{ sampleRate: number; channels: number }>({ sampleRate: 48000, channels: 2 });
   const [clipName, setClipName] = useState('');
   const [clipCategory, setClipCategory] = useState('clip');
   const [directUploadFile, setDirectUploadFile] = useState<File | null>(null);
@@ -1725,6 +1735,12 @@ export default function App() {
   const openSaveDialog = (scope: 'region' | 'full') => {
     if (!requireLogin()) return;
     applySaveScope(scope);
+    const targetSec =
+      scope === 'region' && activeRegion
+        ? Math.max(0, activeRegion.end - activeRegion.start)
+        : duration;
+    const stdBytes = estimateAudioSizeBytes('mp3-standard', targetSec, audioMeta.sampleRate, audioMeta.channels);
+    setSaveFormat(stdBytes > 20 * 1024 * 1024 ? 'mp3-compact' : 'mp3-standard');
     setShowSaveDialog(true);
   };
 
@@ -1775,6 +1791,10 @@ export default function App() {
     ws.on('ready', () => {
       setIsLoading(false);
       setDuration(ws.getDuration());
+      const decoded = ws.getDecodedData();
+      if (decoded) {
+        setAudioMeta({ sampleRate: decoded.sampleRate, channels: decoded.numberOfChannels });
+      }
     });
 
     ws.on('play', () => setIsPlaying(true));
@@ -2318,6 +2338,7 @@ export default function App() {
       try {
         setIsSaving(true);
         setSaveMessage(null);
+        setSaveStage('uploading');
         setUploadProgress(0);
         const file = originalFile;
         const duration = await getFileDuration(file);
@@ -2349,7 +2370,7 @@ export default function App() {
 
         setShowSaveDialog(false);
         setDirectUploadFile(null);
-        setSaveMessage('Audio saved to portfolio!');
+        setSaveMessage(`Audio saved to portfolio (${formatFileSize(file.size)})!`);
         setTimeout(() => setSaveMessage(null), 3000);
       } catch (err) {
         console.error('Direct upload error:', err);
@@ -2357,6 +2378,7 @@ export default function App() {
         setTimeout(() => setSaveMessage(null), 5000);
       } finally {
         setIsSaving(false);
+        setSaveStage(null);
         setUploadProgress(null);
       }
       return;
@@ -2367,6 +2389,7 @@ export default function App() {
     try {
       setIsSaving(true);
       setSaveMessage(null);
+      setSaveStage('decoding');
       setUploadProgress(0);
 
       const response = await fetchAudio(audioUrl);
@@ -2382,7 +2405,7 @@ export default function App() {
         track2Buffer = await audioCtx.decodeAudioData(ab2);
       }
 
-      let wavBlob: Blob;
+      let finalBuf: AudioBuffer;
       let saveDuration: number;
 
       if (useRegion && activeRegion) {
@@ -2399,7 +2422,7 @@ export default function App() {
           }
         }
 
-        let finalBuf = clipBuf;
+        finalBuf = clipBuf;
         if (track2Buffer) {
           const sr2 = track2Buffer.sampleRate;
           const s2 = Math.floor(activeRegion.start * sr2);
@@ -2416,22 +2439,36 @@ export default function App() {
           }
         }
 
-        wavBlob = audioBufferToWav(finalBuf);
         saveDuration = activeRegion.end - activeRegion.start;
       } else {
         // Save full audio (mixed if Track 2 present)
-        const finalBuf = track2Buffer
+        finalBuf = track2Buffer
           ? mixTwoBuffers(audioCtx, audioBuffer, track2Buffer, volume, track2Volume)
           : audioBuffer;
-        wavBlob = audioBufferToWav(finalBuf);
         saveDuration = finalBuf.duration;
       }
       audioCtx.close();
 
-      // Upload WAV to R2 — chunked so it lands in the founder's own bucket when configured
+      const preset = SAVE_AUDIO_PRESETS.find((p) => p.id === saveFormat) ?? SAVE_AUDIO_PRESETS[1];
+      let outBlob: Blob;
+      if (preset.audioFormat === 'mp3') {
+        setSaveStage('encoding');
+        setUploadProgress(0);
+        outBlob = await audioBufferToMp3(finalBuf, {
+          kbps: preset.kbps || 128,
+          mono: preset.mono,
+          onProgress: setUploadProgress,
+        });
+      } else {
+        outBlob = audioBufferToWav(finalBuf);
+      }
+
+      // Upload to R2 — chunked so it lands in the founder's own bucket when configured
       // (vegvisr_org.config) without hitting the per-request body size limit on large files.
-      const fileName = `${useRegion ? 'clip' : 'audio'}-${Date.now()}.wav`;
-      const { r2Key, audioUrl: r2Url } = await uploadAudioToR2Chunked(wavBlob, fileName, 'audio/wav', authUser.email, setUploadProgress);
+      setSaveStage('uploading');
+      setUploadProgress(0);
+      const fileName = `${useRegion ? 'clip' : 'audio'}-${Date.now()}.${preset.ext}`;
+      const { r2Key, audioUrl: r2Url } = await uploadAudioToR2Chunked(outBlob, fileName, preset.mimeType, authUser.email, setUploadProgress);
 
       // Save metadata to portfolio
       const tags = [useRegion ? 'clip' : 'full-audio', 'audio-studio'];
@@ -2442,14 +2479,14 @@ export default function App() {
         userEmail: authUser.email,
         fileName,
         displayName: clipName || (useRegion ? `Clip of ${loadedRecordingName || 'Untitled'}` : loadedRecordingName || 'Untitled'),
-        fileSize: wavBlob.size,
+        fileSize: outBlob.size,
         duration: Math.round(saveDuration),
         r2Key,
         r2Url,
         transcriptionText: '',
         category: clipCategory || (useRegion ? 'clip' : 'recording'),
         tags,
-        audioFormat: 'wav',
+        audioFormat: preset.audioFormat,
         aiService: 'none',
         aiModel: 'none',
         processingTime: 0,
@@ -2467,14 +2504,17 @@ export default function App() {
       if (!metaRes.ok) throw new Error(`Save failed: ${metaRes.status}`);
 
       setShowSaveDialog(false);
-      setSaveMessage(useRegion ? 'Clip saved to portfolio!' : 'Audio saved to portfolio!');
-      setTimeout(() => setSaveMessage(null), 3000);
+      setSaveMessage(
+        `${useRegion ? 'Clip' : 'Audio'} saved to portfolio as ${preset.typeBadge} (${formatFileSize(outBlob.size)})!`
+      );
+      setTimeout(() => setSaveMessage(null), 4000);
     } catch (err) {
       console.error('Save to portfolio error:', err);
       setSaveMessage(`Error: ${err instanceof Error ? err.message : 'Failed to save'}`);
       setTimeout(() => setSaveMessage(null), 5000);
     } finally {
       setIsSaving(false);
+      setSaveStage(null);
       setUploadProgress(null);
     }
   };
@@ -2652,31 +2692,120 @@ export default function App() {
                     />
                   </div>
                   {directUploadFile ? (
-                    <p className="text-xs text-zinc-400">
-                      {directUploadFile.name} &mdash; {(directUploadFile.size / (1024 * 1024)).toFixed(1)} MB, uploaded as-is (no re-encoding)
-                    </p>
-                  ) : activeRegion && saveScope === 'region' ? (
-                    <p className="text-xs text-zinc-400">
-                      Region: {formatClock(activeRegion.start, 1)} &ndash; {formatClock(activeRegion.end, 1)} ({formatClock(activeRegion.end - activeRegion.start, 1)})
-                    </p>
+                    <div className="px-3 py-2.5 rounded-lg bg-zinc-50 border border-zinc-200 text-xs text-zinc-600 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="inline-block font-bold uppercase text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 mr-1.5">
+                          {(directUploadFile.name.split('.').pop() || 'audio').toUpperCase()}
+                        </span>
+                        <span className="truncate">{directUploadFile.name}</span>
+                        <span className="text-zinc-400"> · original file, no re-encoding</span>
+                      </div>
+                      <span className="font-mono font-semibold text-zinc-800 shrink-0">
+                        {formatFileSize(directUploadFile.size)}
+                      </span>
+                    </div>
+                  ) : !(activeRegion && saveScope === 'region') && canSaveOriginalFile ? (
+                    <div className="px-3 py-2.5 rounded-lg bg-zinc-50 border border-zinc-200 text-xs text-zinc-600 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="inline-block font-bold uppercase text-[10px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 mr-1.5">
+                          {(sourceFile!.file.name.split('.').pop() || 'audio').toUpperCase()}
+                        </span>
+                        <span>Whole clip ({formatClock(duration, 1)}) · original file, no re-encoding</span>
+                      </div>
+                      <span className="font-mono font-semibold text-zinc-800 shrink-0">
+                        {formatFileSize(sourceFile!.file.size)}
+                      </span>
+                    </div>
                   ) : (
-                    <p className="text-xs text-zinc-400">
-                      Whole clip &mdash; {formatClock(duration, 1)}
-                      {canSaveOriginalFile
-                        ? <> &middot; original file uploaded as-is ({(sourceFile!.file.size / (1024 * 1024)).toFixed(1)} MB, no re-encoding)</>
-                        : <> &middot; saved as WAV{track2Url ? ' (mixed with overlay track)' : ''}</>}
-                    </p>
+                    (() => {
+                      const targetSec =
+                        activeRegion && saveScope === 'region'
+                          ? Math.max(0, activeRegion.end - activeRegion.start)
+                          : duration;
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                              Format &amp; File Size
+                            </label>
+                            <span className="text-xs text-zinc-400 tabular-nums">
+                              {activeRegion && saveScope === 'region'
+                                ? `Region ${formatClock(activeRegion.start, 1)} – ${formatClock(activeRegion.end, 1)} (${formatClock(targetSec, 1)})`
+                                : `Whole clip · ${formatClock(targetSec, 1)}${track2Url ? ' · mixed' : ''}`}
+                            </span>
+                          </div>
+                          <div className="space-y-1.5" role="radiogroup" aria-label="Output format and file size">
+                            {SAVE_AUDIO_PRESETS.map((preset) => {
+                              const estBytes = estimateAudioSizeBytes(
+                                preset.id,
+                                targetSec,
+                                audioMeta.sampleRate,
+                                audioMeta.channels
+                              );
+                              const selected = saveFormat === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  disabled={isSaving}
+                                  onClick={() => setSaveFormat(preset.id)}
+                                  className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-left transition-all disabled:opacity-50 ${
+                                    selected
+                                      ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500/30'
+                                      : 'border-zinc-200 bg-zinc-50/60 hover:border-zinc-300 hover:bg-zinc-50'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span
+                                      className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded shrink-0 ${
+                                        preset.typeBadge === 'MP3'
+                                          ? 'bg-emerald-100 text-emerald-700'
+                                          : 'bg-amber-100 text-amber-700'
+                                      }`}
+                                    >
+                                      {preset.typeBadge}
+                                    </span>
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-semibold text-zinc-800">{preset.label}</div>
+                                      <div className="text-[11px] text-zinc-500 truncate">{preset.detail}</div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {estBytes > 20 * 1024 * 1024 && (
+                                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-50 text-red-600 border border-red-200">
+                                        &gt; 20 MB
+                                      </span>
+                                    )}
+                                    <span className="font-mono text-xs font-bold text-zinc-800 tabular-nums">
+                                      ~{formatFileSize(estBytes)}
+                                    </span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()
                   )}
                   {isSaving && uploadProgress !== null && (
                     <div>
                       <div className="h-1.5 rounded-full bg-zinc-100 overflow-hidden">
                         <div
                           className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-purple-600 transition-all duration-200"
-                          style={{ width: `${uploadProgress}%` }}
+                          style={{ width: `${saveStage === 'decoding' ? 100 : uploadProgress}%` }}
                         />
                       </div>
                       <p className="text-xs text-zinc-400 mt-1 tabular-nums">
-                        {uploadProgress < 100 ? `Uploading… ${uploadProgress}%` : 'Finishing up…'}
+                        {saveStage === 'decoding'
+                          ? 'Decoding audio…'
+                          : saveStage === 'encoding'
+                            ? `Encoding MP3… ${uploadProgress}%`
+                            : uploadProgress < 100
+                              ? `Uploading… ${uploadProgress}%`
+                              : 'Finishing up…'}
                       </p>
                     </div>
                   )}
@@ -2684,8 +2813,9 @@ export default function App() {
                 <div className="flex items-center gap-3 justify-end">
                   <button
                     type="button"
+                    disabled={isSaving}
                     onClick={() => { setShowSaveDialog(false); setDirectUploadFile(null); }}
-                    className="px-4 py-2 text-zinc-500 hover:text-zinc-700 text-sm font-medium"
+                    className="px-4 py-2 text-zinc-500 hover:text-zinc-700 text-sm font-medium disabled:opacity-40"
                   >
                     Cancel
                   </button>
@@ -2696,7 +2826,15 @@ export default function App() {
                     className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors text-sm font-medium disabled:opacity-50"
                   >
                     {isSaving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
-                    {isSaving ? (uploadProgress !== null ? `Uploading… ${uploadProgress}%` : 'Saving...') : 'Save'}
+                    {isSaving
+                      ? saveStage === 'decoding'
+                        ? 'Decoding…'
+                        : saveStage === 'encoding'
+                          ? `Encoding… ${uploadProgress ?? 0}%`
+                          : uploadProgress !== null
+                            ? `Uploading… ${uploadProgress}%`
+                            : 'Saving...'
+                      : 'Save'}
                   </button>
                 </div>
               </motion.div>
